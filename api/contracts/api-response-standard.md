@@ -42,6 +42,41 @@ A paginated endpoint returns its typed page DTO directly:
 }
 ```
 
+A cursor-paginated endpoint (feeds, chat history, notification inboxes) returns its typed cursor page DTO directly using `Take(limit + 1)` lookahead:
+
+```json
+{
+  "items": [],
+  "nextBeforeId": 1042,
+  "hasMore": true
+}
+```
+
+# Pagination Standards
+
+All new paginated `api/v1/*` endpoints MUST follow these rules (existing v1 endpoints retain their documented contracts unless versioned or updated additively):
+
+## 1. Choosing Offset vs. Cursor / Keyset Pagination
+
+- **Offset Pagination** (`page`, `pageSize`): use for administrative/operator/provider management tables and multi-filter discovery screens where jumping to an arbitrary page or displaying `totalCount` is required.
+- **Cursor / Keyset Pagination** (`beforeId` or `before<Entity>Id`, `limit`): use for chronological feeds, chat histories, notification inboxes, and infinite-scroll mobile lists where deep offset scanning degrades performance or live inserts shift pages.
+
+## 2. Standard Parameters, Bounds & Overflow Safety
+
+- **Defaults & Bounds**: `DefaultPage = 1`, `DefaultPageSize = 20`, `MaxPageSize = 100` (defined canonically in `PaginationPolicy`).
+- **Validation on New Endpoints**: invalid pagination parameters (`page < 1`, `pageSize < 1`, `pageSize > MaxPageSize`, `limit < 1`, `limit > MaxPageSize`, or non-positive cursors) MUST return `400 ValidationProblemDetails` with field-level `errors`.
+- **Overflow-Safe Offset**: compute offsets in 64-bit arithmetic (`((long)page - 1) * pageSize`). When the computed offset overflows `int.MaxValue` or satisfies `offset >= totalCount`, short-circuit and return an empty page with the accurate `totalCount` and `totalPages` without executing `OFFSET ... FETCH` or detail hydration queries.
+- **Cursor Lookahead**: fetch `limit + 1` rows ordered by key descending; `hasMore = rows.Count > limit`, trim to `limit`, and set `nextBeforeId` (or entity-specific cursor field) to the last returned item's key when `hasMore` is `true`, else `null`.
+
+## 3. Deterministic Ordering, Query Hygiene & Database Indexing
+
+- **Deterministic Tie-Breaker**: every paginated `ORDER BY` on a non-unique column (e.g., `updated_at`, `created_at`, `due_date`, `run_date`, `submitted_at`) MUST include a unique tie-breaker (`.ThenBy(x => x.Id)` or `.ThenByDescending(x => x.Id)`) so records never duplicate or disappear across page boundaries.
+- **No In-Memory Full-Table Pagination**: `Skip`/`Take` (or keyset `WHERE id < @beforeId`) MUST execute in SQL before entity materialization. When merging multiple tables (e.g., moderation queues or trip history), merge lightweight keys first and hydrate only the winning `<= pageSize` rows.
+- **Avoid Cartesian Explosion**: paginated queries with multiple one-to-many `.Include()` calls MUST use `.AsSplitQuery()` or batch-hydrate child collections by the current page's IDs.
+- **Pure Reads**: use `.AsNoTracking()` on pure read-only paginated queries (never on tracked command mutations).
+- **Composite Index Alignment**: every paginated query on a growing table MUST be backed by a SQL Server composite index matching its leading filter and `ORDER BY` key order (managed via idempotent Database-First SQL migration scripts).
+- **Non-Breaking Evolution**: when adding server-side pagination to an existing bare-array endpoint consumed by Web or Mobile, introduce an additive `/paged` route or additive nullable response fields rather than breaking existing array consumers.
+
 # Error Examples
 
 Validation failure:
